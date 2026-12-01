@@ -115,31 +115,127 @@ pub struct Pfx
     mac_hash: Str
     mac_iterations: Int
 
-fn attr_value(set: DerNode) -> Result<DerNode, CmsError>
-    let vs = cmsder.children(set)!
-    cmsder.member(vs, 0, "the attribute value")
+// ── chaining ─────────────────────────────────────────────────────────
+
+// The answer of `r` handed to the next step `f`, or the refusal of `r`.  A
+// chain of steps written with it propagates once, where each step written
+// with `!` propagates on its own.
+fn and_then<T, U>(r: Result<T, CmsError>, f: fn(T) -> Result<U, CmsError>) -> Result<U, CmsError>
+    match r
+        Err(e) => Err(e)
+        Ok(v)  => f(v)
+
+// Two independent steps.  Both are read from a value that is already in
+// memory and none has an effect, so the second is evaluated whether or not
+// the first refuses; the answer is the first refusal, as with `!` in order.
+fn both<A, B>(a: Result<A, CmsError>, b: Result<B, CmsError>) -> Result<(A, B), CmsError>
+    match a
+        Err(e) => Err(e)
+        Ok(x)  =>
+            match b
+                Err(e) => Err(e)
+                Ok(y)  => Ok((x, y))
+
+// ── reading helpers ──────────────────────────────────────────────────
+
+// The OBJECT IDENTIFIER at member `i` of `kids`, as dotted text.
+fn oid_at(kids: [DerNode], i: Int, what: Str) -> Result<Str, CmsError>
+    and_then(cmsder.member(kids, i, what), cmsder.oid_text)
+
+// The octets of the OCTET STRING at member `i` of `kids`.
+fn octets_at(kids: [DerNode], i: Int, what: Str) -> Result<Bytes, CmsError>
+    and_then(cmsder.member(kids, i, what), cmsder.octets)
+
+// The INTEGER at member `i` of `kids`.
+fn int_at(kids: [DerNode], i: Int, what: Str) -> Result<Int, CmsError>
+    and_then(cmsder.member(kids, i, what), cmsder.int_value)
+
+// The members of the constructed value at member `i` of `kids`.
+fn kids_at(kids: [DerNode], i: Int, what: Str) -> Result<[DerNode], CmsError>
+    and_then(cmsder.member(kids, i, what), cmsder.children)
+
+// The first member of the constructed value `n`.
+fn first_of(n: DerNode, what: Str) -> Result<DerNode, CmsError>
+    and_then(cmsder.children(n), kids => cmsder.member(kids, 0, what))
+
+// The first member of the constructed value at member `i` of `kids`.
+fn inner_at(kids: [DerNode], i: Int, outer: Str, inner: Str) -> Result<DerNode, CmsError>
+    and_then(cmsder.member(kids, i, outer), n => first_of(n, inner))
+
+// The password-based encryption scheme at member `i` of `kids`.
+fn pbe_at(kids: [DerNode], i: Int, what: Str) -> Result<P12Pbe, CmsError>
+    and_then(cmsder.member(kids, i, what), p12pbe.read)
+
+// The scheme at member `pi` of `kids` and the octets at member `ci`: what
+// a shrouded key and an encrypted safe both hold.
+fn sealed_at(kids: [DerNode], pi: Int, pwhat: Str, ci: Int,
+             cwhat: Str) -> Result<(P12Pbe, Bytes), CmsError>
+    both(pbe_at(kids, pi, pwhat), octets_at(kids, ci, cwhat))
+
+// The members of a SEQUENCE.
+fn seq_members(top: DerNode, what: Str) -> Result<[DerNode], CmsError>
+    and_then(cmsder.expect(top, 16, what), cmsder.children)
+
+// The members of a SEQUENCE that is the whole of `src`.
+fn seq_kids(src: Bytes, what: Str) -> Result<[DerNode], CmsError>
+    and_then(cmsder.root(src), top => seq_members(top, what))
+
+// The object identifier at member 0 of the SEQUENCE `n` and the first member
+// of the value at member 1: the shape of an attribute, of a safe and of the
+// pair that a certificate, CRL or secret bag holds.  `outer` names the value
+// at member 1 and `inner` the member inside it, for the refusal.
+fn typed_pair(n: DerNode, type_what: Str, outer: Str,
+              inner: Str) -> Result<(Str, DerNode), CmsError>
+    and_then(cmsder.children(n),
+        parts => both(oid_at(parts, 0, type_what), inner_at(parts, 1, outer, inner)))
+
+// The scheme and the octets of a SEQUENCE `n` that holds both.
+fn sealed_in(n: DerNode, pi: Int, pwhat: Str, ci: Int,
+             cwhat: Str) -> Result<(P12Pbe, Bytes), CmsError>
+    and_then(cmsder.children(n), kids => sealed_at(kids, pi, pwhat, ci, cwhat))
+
+// The scheme and the ciphertext of the EncryptedContentInfo of an
+// EncryptedData.
+fn eci_sealed(data: DerNode) -> Result<(P12Pbe, Bytes), CmsError>
+    and_then(cmsder.children(data), parts => eci_of(parts))
+
+// The scheme and the ciphertext of the EncryptedContentInfo at member 1.
+fn eci_of(parts: [DerNode]) -> Result<(P12Pbe, Bytes), CmsError>
+    and_then(kids_at(parts, 1, "the EncryptedContentInfo"), eci => eci_fields(eci))
+
+// The scheme at member 1 and the ciphertext at member 2 of the
+// EncryptedContentInfo.
+fn eci_fields(eci: [DerNode]) -> Result<(P12Pbe, Bytes), CmsError>
+    sealed_at(eci, 1, "the encryption algorithm", 2, "the encrypted content")
+
+// The first member of a bag's wrapper, refused unless the wrapper is [0].
+fn unwrapped(wrapper: DerNode) -> Result<DerNode, CmsError>
+    if not cmsder.is_context(wrapper, 0)
+        return Err(CmsMalformed("the bag value is under [0]"))
+    first_of(wrapper, "the bag value")
+
+// The type of a bag and its value, which sits under the context tag [0].
+fn bag_head(kids: [DerNode]) -> Result<(Str, DerNode), CmsError>
+    both(oid_at(kids, 0, "the bag type"),
+         and_then(cmsder.member(kids, 1, "the bag value"), unwrapped))
 
 // The friendly name and local key identifier from a bag's attributes.
 fn attributes_of(set: DerNode) -> Result<(Str, Bytes), CmsError>
     var name = ""
     var id = bytes.zeros(0)
     for a in cmsder.children(set)!
-        let kids = cmsder.children(a)!
-        let o = cmsder.oid_text(cmsder.member(kids, 0, "the attribute type")!)!
-        let v = attr_value(cmsder.member(kids, 1, "the attribute values")!)!
-        if o == OID_FRIENDLY_NAME
-            name = p12kdf.bmp_to_str(cmsder.content(v))!
-        if o == OID_LOCAL_KEY_ID
-            id = cmsder.octets(v)!
+        let attr = typed_pair(a, "the attribute type", "the attribute values", "the attribute value")!
+        if attr.0 == OID_FRIENDLY_NAME
+            name = p12kdf.bmp_to_str(cmsder.content(attr.1))!
+        if attr.0 == OID_LOCAL_KEY_ID
+            id = cmsder.octets(attr.1)!
     Ok((name, id))
 
 fn bag_read(n: DerNode, password: Str, max_iterations: Int) -> Result<P12Bag, CmsError>
     let kids = cmsder.children(n)!
-    let bag_id = cmsder.oid_text(cmsder.member(kids, 0, "the bag type")!)!
-    let wrapper = cmsder.member(kids, 1, "the bag value")!
-    if not cmsder.is_context(wrapper, 0)
-        return Err(CmsMalformed("the bag value is under [0]"))
-    let value = cmsder.member(cmsder.children(wrapper)!, 0, "the bag value")!
+    let head = bag_head(kids)!
+    let bag_id = head.0
+    let value = head.1
     var name = ""
     var id = bytes.zeros(0)
     if list.len(kids) > 2
@@ -157,39 +253,45 @@ fn bag_read(n: DerNode, password: Str, max_iterations: Int) -> Result<P12Bag, Cm
         kind = KIND_SAFE_CONTENTS
     if bag_id == OID_SECRET_BAG
         kind = KIND_SECRET
-        let parts = cmsder.children(value)!
-        value_id = cmsder.oid_text(cmsder.member(parts, 0, "the secret type")!)!
-        let inner = cmsder.member(cmsder.children(cmsder.member(parts, 1, "the secret value")!)!, 0, "the secret value")!
-        body = cmsder.raw(inner)
+        let typed = typed_pair(value, "the secret type", "the secret value", "the secret value")!
+        value_id = typed.0
+        body = cmsder.raw(typed.1)
     if bag_id == OID_CERT_BAG or bag_id == OID_CRL_BAG
         if bag_id == OID_CERT_BAG
             kind = KIND_CERT
         else
             kind = KIND_CRL
-        let parts = cmsder.children(value)!
-        value_id = cmsder.oid_text(cmsder.member(parts, 0, "the type")!)!
-        let inner = cmsder.member(cmsder.children(cmsder.member(parts, 1, "the value")!)!, 0, "the value")!
-        body = cmsder.octets(inner)!
+        let typed = typed_pair(value, "the type", "the value", "the value")!
+        value_id = typed.0
+        body = cmsder.octets(typed.1)!
     if bag_id == OID_SHROUDED_KEY_BAG
         kind = KIND_SHROUDED_KEY
-        let parts = cmsder.children(value)!
-        let pbe = p12pbe.read(cmsder.member(parts, 0, "the encryption algorithm")!)!
-        let ct = cmsder.octets(cmsder.member(parts, 1, "the encrypted key")!)!
+        let sealed = sealed_in(value, 0, "the encryption algorithm", 1, "the encrypted key")!
+        let pbe = sealed.0
         algorithm = pbe.oid
         if pbe.oid == p12pbe.OID_PBES2
-            body = p12pbe.decrypt(pbe, password, max_iterations, ct)!
+            body = p12pbe.decrypt(pbe, password, max_iterations, sealed.1)!
         else
             opened = false
     Ok(P12Bag { kind: kind, bag_id: bag_id, value_id: value_id, value: body, opened: opened,
                 algorithm: algorithm, friendly_name: name, local_key_id: id })
 
 fn bags_of(contents: Bytes, password: Str, max_iterations: Int) -> Result<[P12Bag], CmsError>
-    let top = cmsder.expect(cmsder.root(contents)!, 16, "the SafeContents")!
     var out: [P12Bag] = []
-    for b in cmsder.children(top)!
+    for b in seq_kids(contents, "the SafeContents")!
         let bag = bag_read(b, password, max_iterations)!
         list.push(out, bag)
     Ok(out)
+
+// The bags in the SafeContents that the octets of `inner` hold.
+fn bags_in_octets(inner: DerNode, password: Str, max_iterations: Int) -> Result<[P12Bag], CmsError>
+    and_then(cmsder.octets(inner), contents => bags_of(contents, password, max_iterations))
+
+// The bags in the SafeContents that `enc` decrypts to under `pbe`.
+fn bags_decrypted(pbe: P12Pbe, password: Str, max_iterations: Int,
+                  enc: Bytes) -> Result<[P12Bag], CmsError>
+    and_then(p12pbe.decrypt(pbe, password, max_iterations, enc),
+        plain => bags_of(plain, password, max_iterations))
 
 // The bags in the SafeContents octets of a safe-contents bag.
 pub fn bags_in(bag: P12Bag, password: Str, max_iterations: Int) -> Result<[P12Bag], CmsError> []
@@ -198,30 +300,27 @@ pub fn bags_in(bag: P12Bag, password: Str, max_iterations: Int) -> Result<[P12Ba
     bags_of(bag.value, password, max_iterations)
 
 fn safe_read(n: DerNode, password: Str, max_iterations: Int) -> Result<P12Safe, CmsError>
-    let kids = cmsder.children(n)!
-    let ct = cmsder.oid_text(cmsder.member(kids, 0, "the safe type")!)!
-    let wrapper = cmsder.member(kids, 1, "the safe content")!
-    let inner = cmsder.member(cmsder.children(wrapper)!, 0, "the safe content")!
+    let head = typed_pair(n, "the safe type", "the safe content", "the safe content")!
+    let ct = head.0
+    let inner = head.1
     if ct == OID_DATA
-        let bags = bags_of(cmsder.octets(inner)!, password, max_iterations)!
+        let bags = bags_in_octets(inner, password, max_iterations)!
         return Ok(P12Safe { encrypted: false,
             opened: true,
             algorithm: "",
             bags: bags,
             ciphertext: bytes.zeros(0) })
     if ct == OID_ENCRYPTED_DATA
-        let parts = cmsder.children(inner)!
-        let eci = cmsder.children(cmsder.member(parts, 1, "the EncryptedContentInfo")!)!
-        let pbe = p12pbe.read(cmsder.member(eci, 1, "the encryption algorithm")!)!
-        let enc = cmsder.octets(cmsder.member(eci, 2, "the encrypted content")!)!
+        let sealed = eci_sealed(inner)!
+        let pbe = sealed.0
+        let enc = sealed.1
         if pbe.oid != p12pbe.OID_PBES2
             return Ok(P12Safe { encrypted: true,
                 opened: false,
                 algorithm: pbe.oid,
                 bags: [],
                 ciphertext: enc })
-        let plain = p12pbe.decrypt(pbe, password, max_iterations, enc)!
-        let bags = bags_of(plain, password, max_iterations)!
+        let bags = bags_decrypted(pbe, password, max_iterations, enc)!
         return Ok(P12Safe { encrypted: true,
             opened: true,
             algorithm: pbe.oid,
@@ -243,14 +342,72 @@ fn hmac(hash: Str, key: Bytes, msg: Bytes) -> Result<Bytes, CmsError>
         // cov: skip — `mac_of` derives the MAC key first, and `p12kdf.derive` refuses every hash this match does not name
         _                        => Err(CmsUnsupportedAlg(hash))
 
+// The key of the MAC, derived from the password with purpose 3.
+fn mac_key(hash: Str, password: Str, salt: Bytes, iterations: Int) -> Result<Bytes, CmsError>
+    and_then(p12kdf.bmp_password(password),
+        bmp => p12kdf.derive(hash, 3, bmp, salt, iterations, mac_key_len(hash)))
+
 // The MAC of the AuthenticatedSafe octets under the password.
 pub fn mac_of(hash: Str, password: Str, salt: Bytes, iterations: Int,
               safe: Bytes) -> Result<Bytes, CmsError> []
-    let bmp = p12kdf.bmp_password(password)!
-    let key = p12kdf.derive(hash, 3, bmp, salt, iterations, mac_key_len(hash))!
-    hmac(hash, key, safe)
+    and_then(mac_key(hash, password, salt, iterations), key => hmac(hash, key, safe))
 
 // ── reading ──────────────────────────────────────────────────────────
+
+// The fields of the MacData of a PFX.
+struct MacFields
+    hash: Str
+    want: Bytes
+    salt: Bytes
+    iterations: Int
+
+// The hash and the MAC of the DigestInfo at member 0 of a MacData.
+fn digest_pair(mac: [DerNode]) -> Result<(Str, Bytes), CmsError>
+    and_then(kids_at(mac, 0, "the digest info"), di => digest_fields(di))
+
+// The hash at member 0 and the MAC at member 1 of a DigestInfo.
+fn digest_fields(di: [DerNode]) -> Result<(Str, Bytes), CmsError>
+    both(and_then(cmsder.member(di, 0, "the MAC algorithm"), alg_oid), octets_at(di, 1, "the MAC"))
+
+// The object identifier of `alg`, as a step of a chain.
+fn oid_of_alg(alg: DerAlg) -> Result<Str, CmsError>
+    Ok(alg.oid)
+
+// The object identifier of an AlgorithmIdentifier.
+fn alg_oid(n: DerNode) -> Result<Str, CmsError>
+    and_then(cmsder.alg_of(n), oid_of_alg)
+
+// The iteration count of a MacData, 1 when it is left out.
+fn mac_count(mac: [DerNode]) -> Result<Int, CmsError>
+    if list.len(mac) > 2
+        return cmsder.int_value(mac[2])
+    Ok(1)
+
+// The fields of a MacData from the nested pairs that `mac_members` reads.
+fn mac_fields(f: (((Str, Bytes), Bytes), Int)) -> Result<MacFields, CmsError>
+    let front = f.0
+    let digest = front.0
+    Ok(MacFields { hash: digest.0, want: digest.1, salt: front.1, iterations: f.1 })
+
+// The fields of a MacData.
+fn mac_read(n: DerNode) -> Result<MacFields, CmsError>
+    and_then(cmsder.children(n), mac => mac_members(mac))
+
+// The fields of the members of a MacData.
+fn mac_members(mac: [DerNode]) -> Result<MacFields, CmsError>
+    and_then(both(both(digest_pair(mac), octets_at(mac, 1, "the MAC salt")), mac_count(mac)), mac_fields)
+
+// The octets of the authSafe, a ContentInfo of type data, at member 1.
+fn auth_body(kids: [DerNode]) -> Result<Bytes, CmsError>
+    and_then(cmsder.member(kids, 1, "the authSafe"), auth => data_octets(auth))
+
+// The octets of a ContentInfo of type data.
+fn data_octets(info: DerNode) -> Result<Bytes, CmsError>
+    and_then(cmsinfo.read(cmsder.raw(info)), info_octets)
+
+// The octets of the content of a ContentInfo of type data.
+fn info_octets(info: CmsInfo) -> Result<Bytes, CmsError>
+    and_then(cmsinfo.content_of(info, OID_DATA), cmsder.octets)
 
 // Read a PFX.  The MAC is checked first; a wrong password and a damaged
 // file are both `CmsAuthFailed`.  A PFX without a MAC is refused unless
@@ -258,38 +415,28 @@ pub fn mac_of(hash: Str, password: Str, salt: Bytes, iterations: Int,
 // MAC and of every PBKDF2 derivation, because the count is the writer's.
 pub fn read(src: Bytes, password: Str, max_iterations: Int,
             require_mac: Bool) -> Result<Pfx, CmsError> []
-    let top = cmsder.expect(cmsder.root(src)!, 16, "the PFX")!
-    let kids = cmsder.children(top)!
-    let version = cmsder.int_value(cmsder.member(kids, 0, "the version")!)!
+    let kids = seq_kids(src, "the PFX")!
+    let version = int_at(kids, 0, "the version")!
     if version != 3
         return Err(CmsMalformed("the PFX version is ${version}, only 3 is defined"))
-    let auth = cmsder.member(kids, 1, "the authSafe")!
-    let info = cmsinfo.read(cmsder.raw(auth))!
-    let body = cmsder.octets(cmsinfo.content_of(info, OID_DATA)!)!
+    let body = auth_body(kids)!
     var mac_hash = ""
     var mac_iterations = 0
     var mac_present = false
     if list.len(kids) > 2
-        let mac = cmsder.children(kids[2])!
-        let di = cmsder.children(cmsder.member(mac, 0, "the digest info")!)!
-        let alg = cmsder.alg_of(cmsder.member(di, 0, "the MAC algorithm")!)!
-        let want = cmsder.octets(cmsder.member(di, 1, "the MAC")!)!
-        let salt = cmsder.octets(cmsder.member(mac, 1, "the MAC salt")!)!
-        mac_iterations = 1
-        if list.len(mac) > 2
-            mac_iterations = cmsder.int_value(mac[2])!
+        let mac = mac_read(kids[2])!
+        mac_iterations = mac.iterations
         if mac_iterations < 1 or mac_iterations > max_iterations
             return Err(CmsBadKey("the MAC iteration count is ${mac_iterations}, the limit is ${max_iterations}"))
-        mac_hash = alg.oid
-        let got = mac_of(mac_hash, password, salt, mac_iterations, body)!
-        if not digest.ct_eq(got, want)
+        mac_hash = mac.hash
+        let got = mac_of(mac_hash, password, mac.salt, mac_iterations, body)!
+        if not digest.ct_eq(got, mac.want)
             return Err(CmsAuthFailed)
         mac_present = true
     else if require_mac
         return Err(CmsNoMatch("a MAC in the PFX"))
     var safes: [P12Safe] = []
-    let seq = cmsder.expect(cmsder.root(body)!, 16, "the AuthenticatedSafe")!
-    for s in cmsder.children(seq)!
+    for s in seq_kids(body, "the AuthenticatedSafe")!
         let safe = safe_read(s, password, max_iterations)!
         list.push(safes, safe)
     Ok(Pfx { version: version, safes: safes, mac_present: mac_present, mac_hash: mac_hash,
@@ -345,28 +492,48 @@ pub struct P12Params
     mac_salt: Bytes
     mac_iterations: Int
 
+// ── writing helpers ──────────────────────────────────────────────────
+
+// A SEQUENCE of the encoded object identifier `o` and `parts`.
+fn seq_after(o: Bytes, parts: [Bytes]) -> Result<Bytes, CmsError>
+    Ok(cmsder.seq([o, ...parts]))
+
+// A SEQUENCE of the object identifier `oid` and `parts`.
+fn typed_seq(oid: Str, parts: [Bytes]) -> Result<Bytes, CmsError>
+    and_then(cmsder.oid(oid), o => seq_after(o, parts))
+
+// An attribute: its type and a SET of one value.
+fn attribute(oid: Str, value: Bytes) -> Result<Bytes, CmsError>
+    typed_seq(oid, [cmsder.set_of([value])])
+
+// The friendlyName attribute for `name`, a BMPString.
+fn friendly_attribute(name: Str) -> Result<Bytes, CmsError>
+    and_then(p12kdf.bmp_text(name), text => attribute(OID_FRIENDLY_NAME, cmsder.tlv(30, text)))
+
 fn attribute_set(e: P12Entry) -> Result<Bytes, CmsError>
     var attrs: [Bytes] = []
     if e.friendly_name != ""
-        let name = p12kdf.bmp_text(e.friendly_name)!
-        list.push(attrs, cmsder.seq([cmsder.oid(OID_FRIENDLY_NAME)!, cmsder.set_of([cmsder.tlv(30, name)])]))
+        list.push(attrs, friendly_attribute(e.friendly_name)!)
     if bytes.len(e.local_key_id) > 0
-        list.push(attrs,
-            cmsder.seq([cmsder.oid(OID_LOCAL_KEY_ID)!, cmsder.set_of([cmsder.oct(e.local_key_id)])]))
+        list.push(attrs, attribute(OID_LOCAL_KEY_ID, cmsder.oct(e.local_key_id))!)
     Ok(cmsder.set_of(attrs))
 
 fn bag_write(bag_id: Str, value: Bytes, e: P12Entry) -> Result<Bytes, CmsError>
-    let attrs = attribute_set(e)!
-    Ok(cmsder.seq([cmsder.oid(bag_id)!, cmsder.ctx(0, value), attrs]))
+    and_then(attribute_set(e), attrs => typed_seq(bag_id, [cmsder.ctx(0, value), attrs]))
 
 fn cert_bag(e: P12Entry) -> Result<Bytes, CmsError>
-    let inner = cmsder.seq([cmsder.oid(OID_X509_CERTIFICATE)!, cmsder.ctx(0, cmsder.oct(e.value))])
-    bag_write(OID_CERT_BAG, inner, e)
+    and_then(typed_seq(OID_X509_CERTIFICATE, [cmsder.ctx(0, cmsder.oct(e.value))]),
+        inner => bag_write(OID_CERT_BAG, inner, e))
+
+// The ciphertext of `plain` under PBES2 and the AlgorithmIdentifier that
+// names the scheme.
+fn sealed_pair(password: Str, salt: Bytes, iterations: Int, iv: Bytes,
+               plain: Bytes) -> Result<(Bytes, Bytes), CmsError>
+    both(p12pbe.encrypt(password, salt, iterations, iv, plain), p12pbe.alg_id(salt, iterations, iv))
 
 fn shrouded_bag(e: P12Entry, password: Str, iterations: Int) -> Result<Bytes, CmsError>
-    let ct = p12pbe.encrypt(password, e.salt, iterations, e.iv, e.value)!
-    let alg = p12pbe.alg_id(e.salt, iterations, e.iv)!
-    bag_write(OID_SHROUDED_KEY_BAG, cmsder.seq([alg, cmsder.oct(ct)]), e)
+    let sealed = sealed_pair(password, e.salt, iterations, e.iv, e.value)!
+    bag_write(OID_SHROUDED_KEY_BAG, cmsder.seq([sealed.1, cmsder.oct(sealed.0)]), e)
 
 // A PFX holding `keys` shrouded under PBES2 in a `data` safe and `certs` in
 // an `encryptedData` safe under PBES2, with a HMAC-SHA-256 MAC: the layout
@@ -381,10 +548,8 @@ pub fn write(certs: [P12Entry], keys: [P12Entry], password: Str,
         for c in certs
             let b = cert_bag(c)!
             list.push(bags, bytes.clone(b))
-        let plain = cmsder.seq(bags)
-        let ct = p12pbe.encrypt(password, p.cert_salt, p.pbkdf2_iterations, p.cert_iv, plain)!
-        let alg = p12pbe.alg_id(p.cert_salt, p.pbkdf2_iterations, p.cert_iv)!
-        let eci = cmsder.seq([cmsder.oid(OID_DATA)!, alg, cmsder.ctx_prim(0, ct)])
+        let sealed = sealed_pair(password, p.cert_salt, p.pbkdf2_iterations, p.cert_iv, cmsder.seq(bags))!
+        let eci = typed_seq(OID_DATA, [sealed.1, cmsder.ctx_prim(0, sealed.0)])!
         list.push(safes, cmsinfo.write(OID_ENCRYPTED_DATA, cmsder.seq([cmsder.int_u(0), eci]))!)
     if list.len(keys) > 0
         var bags: [Bytes] = []

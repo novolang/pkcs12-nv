@@ -1,0 +1,82 @@
+// pkcs12_shape_tests.nv — what the reader says about a structure with a
+// member missing or of the wrong kind.
+//
+// A reader that takes a structure apart in one chain answers the first
+// refusal in reading order, and the text names the member.  Each case below
+// leaves out one member and pins that text.
+
+use std.test
+use std.bytes
+use cmserr
+use cmsoid
+use cmsder
+use p12pbe
+
+fn h(s: Str) -> Bytes
+    bytes.from_hex(s) ?? bytes.zeros(0)
+
+fn hex(b: Bytes) -> Str
+    bytes.to_hex(b)
+
+fn must(r: Result<Bytes, CmsError>) -> Bytes
+    match r
+        Ok(b)  => bytes.clone(b)
+        Err(e) =>
+            test.fail(e.message())
+            bytes.zeros(0)
+
+fn t(tag: Int, body: Str) -> Str
+    hex(cmsder.tlv(tag, h(body)))
+
+fn oidh(text: Str) -> Str
+    hex(must(cmsder.oid(text)))
+
+fn algh(text: Str) -> Str
+    t(48, oidh(text))
+
+fn algp(text: Str, params: Str) -> Str
+    t(48, oidh(text) + params)
+
+fn inth(n: Int) -> Str
+    hex(cmsder.int_u(n))
+
+fn zeros(n: Int) -> Str
+    hex(bytes.zeros(n))
+
+// What `p12pbe.read` answers for an AlgorithmIdentifier given as hex.
+fn read_said(alg: Str) -> Str
+    match cmsder.root(h(alg))
+        Err(e)   => e.message()
+        Ok(node) =>
+            match p12pbe.read(node)
+                Err(e) => e.message()
+                Ok(_)  => "ok"
+
+// PBES2 parameters from the hex of the key derivation function and the scheme.
+fn pbes2(members: Str) -> Str
+    algp(p12pbe.OID_PBES2, t(48, members))
+
+fn pbkdf2(params: Str) -> Str
+    algp(OID_PBKDF2, params)
+
+fn cipher() -> Str
+    algp(OID_AES128_CBC, t(4, zeros(16)))
+
+@test
+fn test_pbes2_parameters_with_a_member_missing() [io]
+    test.case("the two algorithms of the parameters")
+    test.assert_eq_str(read_said(pbes2("")),
+        "cms: malformed structure: the key derivation function is missing")
+    test.assert_eq_str(read_said(pbes2(algh(OID_PBKDF2))),
+        "cms: malformed structure: the encryption scheme is missing")
+    test.assert_eq_str(read_said(algp(p12pbe.OID_PBES2, "0500")),
+        "cms: malformed structure: a primitive value has no members")
+    test.case("the first refusal wins when two members are missing")
+    test.assert_eq_str(read_said(pbes2(pbkdf2(t(48, "")) + cipher())),
+        "cms: malformed structure: the salt is missing")
+    test.case("the PBKDF2 parameters")
+    test.assert_eq_str(read_said(pbes2(pbkdf2(t(48, t(4, zeros(8)))) + cipher())),
+        "cms: malformed structure: the iteration count is missing")
+    test.assert_eq_str(read_said(pbes2(pbkdf2(t(48, t(4, zeros(8)) + inth(1000) + t(4, ""))) + cipher())),
+        "cms: malformed structure: a primitive value has no members")
+    test.assert_eq_str(read_said(pbes2(pbkdf2(t(48, t(4, zeros(8)) + inth(1000))) + cipher())), "ok")

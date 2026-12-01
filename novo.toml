@@ -1,6 +1,6 @@
 [package]
 name        = "pkcs12-nv"
-version     = "0.1.0"
+version     = "0.1.1"
 description = "PKCS #12, RFC 7292, over cms-nv: the PFX with its MAC (HMAC-SHA-1 and HMAC-SHA-256 under the appendix B key derivation), the AuthenticatedSafe of data and encrypted-data safes, and the SafeBags (key, shrouded key, certificate, CRL, secret and safe contents) with their friendlyName and localKeyId.  Reads and writes the password-based encryption OpenSSL 3 writes, PBES2 with PBKDF2-HMAC-SHA-256 and AES-256-CBC; the legacy TripleDES and RC2 schemes are named and left encrypted."
 license     = "Apache-2.0"
 stability   = "experimental"

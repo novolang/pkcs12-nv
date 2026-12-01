@@ -160,8 +160,10 @@ implementation that is not this one. RFC 7292 prints no example bytes. The
 derivation is also checked against the published vector of the PKCS #12 test
 suites and against an independent implementation, for every hash. In the
 other direction, `openssl pkcs12` opens and prints the files this package
-writes. `tests/pkcs12_tests.nv` holds the vectors and `tests/pkcs12_refusal_tests.nv`
-the crafted refusals. `tests/coverage.sh` measures the line coverage of `src/`.
+writes. `tests/pkcs12_tests.nv` holds the vectors, `tests/pkcs12_refusal_tests.nv`
+the crafted refusals and `tests/pkcs12_shape_tests.nv` the refusals for PBES2
+parameters with a member missing. `tests/coverage.sh` measures the line coverage
+of `src/`.
 
 ## Licence
 
